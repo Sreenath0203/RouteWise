@@ -1,13 +1,13 @@
-# RouteWise -- Intelligent Weather-Aware Truck Routing Platform
+# RouteWise --- Intelligent Weather-Aware Truck Routing Platform
 
 **Smarter Routes. Safer Journeys.**
 
 RouteWise is a full-stack prototype that helps dispatchers compare route
 alternatives using forecast weather conditions, cargo-load risk rules,
 and estimated journey costs. It combines route planning,
-checkpoint-level weather intelligence, a live map, fleet configuration,
-road alerts, fuel-stop discovery, and fuel/toll expense estimates in one
-workspace.
+checkpoint-level weather intelligence, an interactive map, fleet
+configuration, road alerts, fuel-stop discovery, and fuel/toll expense
+estimates in one workspace.
 
 > **Project status:** Internship assessment prototype. Route, weather,
 > toll, and cost outputs are estimates and should be verified before
@@ -26,6 +26,7 @@ workspace.
 -   [Fuel and Toll Estimates](#fuel-and-toll-estimates)
 -   [API Overview](#api-overview)
 -   [Project Structure](#project-structure)
+-   [Deployment Notes](#deployment-notes)
 -   [Limitations and Assumptions](#limitations-and-assumptions)
 -   [Security Notes](#security-notes)
 
@@ -49,12 +50,12 @@ workspace.
     with those times.
 -   Inspect hourly forecast conditions over an available 48-hour window.
 -   View checkpoint weather details and risk-coloured route segments on
-    Google Maps.
+    an interactive Mapbox map.
 
 ### Weather Risk Assessment
 
--   Evaluate wind, rain, and snow conditions against configurable
-    assessment thresholds.
+-   Evaluate wind, rain, and snow conditions against assessment
+    thresholds.
 -   Apply additional cargo-load rules to wind risk.
 -   Summarise route risk and rank alternatives using the assessment
     priority rules.
@@ -96,27 +97,28 @@ workspace.
 
 ## Technology Stack
 
-  -----------------------------------------------------------------------
-  Layer                               Technology
-  ----------------------------------- -----------------------------------
-  Frontend                            React, Vite, JavaScript
+  ---------------------------------------------------------------------
+  Layer                              Technology
+  ---------------------------------- ----------------------------------
+  Frontend                           React, Vite, JavaScript
 
-  UI / Maps                           Google Maps JavaScript API
+  UI / Maps                          Mapbox GL JS, Mapbox Streets v12
 
-  Address autocomplete                Geoapify
+  Address autocomplete               Geoapify
 
-  Backend                             Python, Django, Django REST
-                                      Framework
+  Backend                            Python, Django, Django REST
+                                     Framework
 
-  Routing                             Google Routes API
+  Routing                            Google Routes API
 
-  Weather                             Open-Meteo Forecast API
+  Weather                            Open-Meteo Forecast API
 
-  Geospatial toll / fuel discovery    OpenStreetMap data via Overpass API
+  Geospatial toll / fuel discovery   OpenStreetMap data via Overpass
+                                     API
 
-  Local persistence                   Browser `localStorage`; Django
-                                      SQLite default
-  -----------------------------------------------------------------------
+  Local persistence                  Browser `localStorage`; Django
+                                     SQLite default
+  ---------------------------------------------------------------------
 
 ## Architecture
 
@@ -140,22 +142,28 @@ Django REST backend
                 Risk levels, route summaries, recommended route
 
 Frontend integrations:
-- Google Maps JavaScript API: map display and route visualisation
+- Mapbox GL JS / Mapbox Streets: map display and route visualisation
 - Geoapify: origin / destination autocomplete
 - OpenStreetMap Overpass API: mapped fuel and toll point discovery
 ```
+
+**Important distinction:** Mapbox is used to display the map in the
+frontend. Google Routes API is still used by the backend to generate
+route alternatives. Replacing the map provider does not replace the
+routing service.
 
 ## Getting Started
 
 ### Prerequisites
 
-Install the following before running the project:
+Install or obtain the following before running the project:
 
 -   Python 3.10 or later (the project was developed and tested with
     Python 3.14).
 -   Node.js and npm.
--   Google Cloud project with the required Maps APIs enabled and a valid
-    API key.
+-   Google Cloud project with the Google Routes API enabled and a valid
+    server-side API key.
+-   Mapbox account and public access token for the frontend map.
 -   Geoapify API key for address autocomplete.
 -   Internet access for external routing, weather, map, geocoding, and
     OpenStreetMap services.
@@ -163,7 +171,7 @@ Install the following before running the project:
 ### 1. Clone the repository
 
 ``` bash
-git clone <YOUR_GITHUB_REPOSITORY_URL>
+git clone https://github.com/Sreenath0203/RouteWise.git
 cd RouteWise
 ```
 
@@ -197,6 +205,14 @@ cd frontend
 npm install
 ```
 
+The frontend uses Mapbox GL JS. If your local dependencies have not yet
+been updated to Mapbox, install it with:
+
+``` powershell
+npm uninstall maplibre-gl
+npm install mapbox-gl
+```
+
 Create `frontend/.env` and configure the frontend variables described
 below.
 
@@ -211,20 +227,23 @@ excluded from Git.
 GOOGLE_MAPS_API_KEY=YOUR_GOOGLE_ROUTES_API_KEY
 ```
 
-The backend uses this key for Google Routes API requests. If your local
-settings define additional variables, retain those as required by your
-configuration.
+The backend uses this key for Google Routes API requests. Keep this key
+server-side; do not expose it in frontend code.
 
 ### `frontend/.env`
 
 ``` env
-VITE_GOOGLE_MAPS_API_KEY=YOUR_GOOGLE_MAPS_JAVASCRIPT_API_KEY
+VITE_MAPBOX_ACCESS_TOKEN=YOUR_PUBLIC_MAPBOX_ACCESS_TOKEN
 VITE_GEOAPIFY_API_KEY=YOUR_GEOAPIFY_API_KEY
+VITE_API_BASE_URL=http://127.0.0.1:8000
 ```
 
--   `VITE_GOOGLE_MAPS_API_KEY` is used by the browser to load Google
-    Maps.
--   `VITE_GEOAPIFY_API_KEY` is used for address autocomplete.
+-   `VITE_MAPBOX_ACCESS_TOKEN` is used by the browser to load the Mapbox
+    Streets map. A Mapbox public (`pk.`) token is intended for
+    client-side use; configure URL/referrer restrictions and appropriate
+    usage limits in your Mapbox account.
+-   `VITE_GEOAPIFY_API_KEY` is used for origin and destination
+    autocomplete.
 
 After changing a Vite environment file, restart the frontend development
 server.
@@ -286,8 +305,8 @@ Open the frontend URL in your browser.
 8.  Route summaries are compared and a recommended alternative is
     returned.
 9.  The frontend displays route alternatives, checkpoint markers,
-    weather details, forecast controls, and risk-coloured route
-    segments.
+    weather details, forecast controls, and risk-coloured route segments
+    on Mapbox.
 10. Fuel and toll expense estimates can be reviewed for a selected
     route.
 
@@ -376,18 +395,18 @@ rates before travel.
 
 ## API Overview
 
-  -------------------------------------------------------------------------
-  Method                  Endpoint                  Purpose
-  ----------------------- ------------------------- -----------------------
-  GET                     `/api/health/`            Backend health check
+  -----------------------------------------------------------------------
+  Method                Endpoint                  Purpose
+  --------------------- ------------------------- -----------------------
+  GET                   `/api/health/`            Backend health check
 
-  POST                    `/api/routes/generate/`   Generate route
-                                                    alternatives,
-                                                    checkpoints, weather
-                                                    enrichment, risk
-                                                    summaries, and
-                                                    recommendation
-  -------------------------------------------------------------------------
+  POST                  `/api/routes/generate/`   Generate route
+                                                  alternatives,
+                                                  checkpoints, weather
+                                                  enrichment, risk
+                                                  summaries, and
+                                                  recommendation
+  -----------------------------------------------------------------------
 
 The route-generation request includes trip details such as origin,
 destination, departure time, load weight, and checkpoint interval. Refer
@@ -421,6 +440,40 @@ RouteWise/
 The exact app and component filenames may vary with the submitted
 repository version.
 
+## Deployment Notes
+
+### Frontend on Vercel
+
+The frontend can be deployed to Vercel using the following settings:
+
+-   **Root Directory:** `frontend`
+-   **Framework Preset:** Vite
+-   **Build Command:** `npm run build`
+-   **Output Directory:** `dist`
+-   **Install Command:** `npm install`
+
+Add these environment variables to the Vercel project for the relevant
+deployment environment:
+
+``` env
+VITE_MAPBOX_ACCESS_TOKEN=YOUR_PUBLIC_MAPBOX_ACCESS_TOKEN
+VITE_GEOAPIFY_API_KEY=YOUR_GEOAPIFY_API_KEY
+VITE_API_BASE_URL=http://127.0.0.1:8000
+```
+
+Redeploy after adding or changing environment variables.
+
+### Backend hosting and API URL
+
+The Django backend must also be deployed to a publicly reachable hosting
+provider for the Vercel frontend to generate routes online. A frontend
+running on Vercel cannot access a developer's local `127.0.0.1` backend.
+
+The frontend API base URL must be configured to point to the deployed
+Django backend, and the backend must allow requests from the deployed
+frontend origin through its CORS settings. Do not put the server-side
+Google Routes API key in Vercel frontend environment variables.
+
 ## Limitations and Assumptions
 
 -   **Truck restrictions:** Google Routes is requested in standard
@@ -445,9 +498,9 @@ repository version.
     not an official current tariff.
 -   **Fuel costs:** Fuel cost depends on the user-entered mileage and
     diesel price, not live fuel-price feeds.
--   **External services:** Google Maps, Google Routes, Geoapify,
-    Open-Meteo, and Overpass are third-party services with their own
-    quotas, availability, terms, and billing policies.
+-   **External services:** Mapbox, Google Routes, Geoapify, Open-Meteo,
+    and Overpass are third-party services with their own quotas,
+    availability, terms, and billing policies.
 -   **Local browser data:** Truck profile and application preferences
     are stored in browser `localStorage`; they are not synchronised to a
     user account or backend database.
@@ -456,11 +509,14 @@ repository version.
 
 -   Never commit `.env` files, API keys, credentials, or local virtual
     environments.
--   Restrict browser API keys by HTTP referrer and enable only the APIs
-    required by the frontend.
+-   Restrict the Mapbox public token by allowed URLs/referrers where
+    supported and monitor usage.
+-   Restrict Geoapify keys and set suitable usage limits where
+    available.
 -   Restrict server-side Google API keys to the required APIs and
     appropriate server usage where possible.
--   Set appropriate usage quotas and budget alerts in Google Cloud.
+-   Set appropriate usage quotas and budget alerts with the relevant
+    providers.
 -   Do not expose server-side API keys in frontend code or public
     repositories.
 -   Review third-party API terms and attribution requirements before

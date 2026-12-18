@@ -1,12 +1,7 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import axios from "axios";
-import {
-  GoogleMap,
-  InfoWindowF,
-  MarkerF,
-  PolylineF,
-  useJsApiLoader,
-} from "@react-google-maps/api";
+import mapboxgl from "mapbox-gl";
+import "mapbox-gl/dist/mapbox-gl.css";
 import {
   Activity, AlertTriangle, Bell, CheckCircle2, ChevronDown,
   Clock3, CloudRain, Fuel, MapPin, Navigation,
@@ -16,8 +11,8 @@ import {
 import "./App.css";
 
 const API_URL = "http://127.0.0.1:8000/api/routes/generate/";
-const MAPS_KEY = import.meta.env.VITE_GOOGLE_MAPS_API_KEY || "";
 const GEOAPIFY_KEY = import.meta.env.VITE_GEOAPIFY_API_KEY || "";
+const MAPBOX_ACCESS_TOKEN = import.meta.env.VITE_MAPBOX_ACCESS_TOKEN || "";
 
 const ROUTE_COLORS = ["#16a36a", "#3485e8", "#e69a36"];
 
@@ -40,11 +35,7 @@ const navigation = [
   { label: "Fuel & Toll Expense", icon: Activity },
 ];
 
-const mapContainerStyle = {
-  width: "100%",
-  height: "100%",
-  minHeight: "430px",
-};
+
 
 const defaultCenter = { lat: 11.0168, lng: 76.9558 };
 
@@ -204,431 +195,289 @@ function getDemoRisk(index) {
 }
 
 // --------------------------------------------------
-// LIVE GOOGLE MAP
+// MAPBOX GL JS
 // --------------------------------------------------
 
 function LiveRouteMap({ routes = [], trip, forecastTime = null, demoRiskMode = false }) {
+  const mapContainerRef = useRef(null);
+  const mapRef = useRef(null);
+  const markersRef = useRef([]);
   const [selectedRouteId, setSelectedRouteId] = useState(null);
-  const [selectedCheckpoint, setSelectedCheckpoint] = useState(null);
-
-  const { isLoaded, loadError } = useJsApiLoader({
-    id: "routewise-google-map",
-    googleMapsApiKey: MAPS_KEY,
-  });
+  const [mapReady, setMapReady] = useState(false);
 
   const routePaths = useMemo(
-    () => routes.map(route => ({
-      route,
-      path: decodePolyline(route.encoded_polyline),
-    })),
+    () => routes.map(route => ({ route, path: decodePolyline(route.encoded_polyline) })),
     [routes]
   );
 
   const recommended = routes.find(route => route.is_recommended);
-
   const activeRoute =
     routes.find(route => String(route.route_id) === String(selectedRouteId)) ||
-    recommended ||
-    routes[0] ||
-    null;
+    recommended || routes[0] || null;
+  const activePath = routePaths.find(item =>
+    String(item.route.route_id) === String(activeRoute?.route_id)
+  )?.path || [];
 
-  const activePath =
-    routePaths.find(item =>
-      String(item.route.route_id) === String(activeRoute?.route_id)
-    )?.path || [];
-
-  // Split the selected route polyline into checkpoint-to-checkpoint segments.
-  // Each segment inherits the risk calculated at its ending checkpoint.
   const activeRiskSegments = useMemo(() => {
     if (!activeRoute || activePath.length < 2) return [];
-
     const checkpoints = (activeRoute.checkpoints || [])
-      .filter(point =>
-        typeof point.latitude === "number" &&
-        typeof point.longitude === "number"
-      )
+      .filter(point => typeof point.latitude === "number" && typeof point.longitude === "number")
       .slice()
       .sort((a, b) => Number(a.distance_miles || 0) - Number(b.distance_miles || 0));
-
     if (!checkpoints.length) return [];
 
     const nearestPathIndex = (point, startAt = 0) => {
       let bestIndex = startAt;
       let bestDistance = Infinity;
-
       for (let i = startAt; i < activePath.length; i += 1) {
         const candidate = activePath[i];
-        const latDiff = candidate.lat - point.latitude;
-        const lngDiff = candidate.lng - point.longitude;
-        const distance = latDiff * latDiff + lngDiff * lngDiff;
-        if (distance < bestDistance) {
-          bestDistance = distance;
-          bestIndex = i;
-        }
+        const distance = (candidate.lat - point.latitude) ** 2 + (candidate.lng - point.longitude) ** 2;
+        if (distance < bestDistance) { bestDistance = distance; bestIndex = i; }
       }
       return bestIndex;
     };
 
     const anchors = [{ pathIndex: 0, point: null }];
     let lastIndex = 0;
-
     checkpoints.forEach(point => {
       const pathIndex = nearestPathIndex(point, lastIndex);
-      if (pathIndex > lastIndex) {
-        anchors.push({ pathIndex, point });
-        lastIndex = pathIndex;
-      }
+      if (pathIndex > lastIndex) { anchors.push({ pathIndex, point }); lastIndex = pathIndex; }
     });
-
     if (lastIndex < activePath.length - 1) {
-      anchors.push({
-        pathIndex: activePath.length - 1,
-        point: checkpoints[checkpoints.length - 1],
-      });
+      anchors.push({ pathIndex: activePath.length - 1, point: checkpoints[checkpoints.length - 1] });
     }
 
     const segments = [];
     for (let i = 1; i < anchors.length; i += 1) {
-      const start = anchors[i - 1].pathIndex;
-      const end = anchors[i].pathIndex;
+      const startIndex = anchors[i - 1].pathIndex;
+      const endIndex = anchors[i].pathIndex;
       const checkpoint = anchors[i].point;
-      if (!checkpoint || end <= start) continue;
-
+      if (!checkpoint || endIndex <= startIndex) continue;
       const forecast = getForecastAtTime(checkpoint, forecastTime);
       const checkpointIndex = checkpoints.indexOf(checkpoint);
       const risk = demoRiskMode
         ? getDemoRisk(checkpointIndex)
-        : forecastTime
-          ? (forecast?.risk?.overall_risk || "UNKNOWN")
+        : forecastTime ? (forecast?.risk?.overall_risk || "UNKNOWN")
           : (checkpoint.risk?.overall_risk || "UNKNOWN");
-
       segments.push({
-        key: `${checkpoint.checkpoint_number || i}-${start}-${end}`,
-        path: activePath.slice(start, end + 1),
+        key: `${checkpoint.checkpoint_number || i}-${startIndex}-${endIndex}`,
+        path: activePath.slice(startIndex, endIndex + 1),
         risk,
       });
     }
-
     return segments;
   }, [activeRoute, activePath, forecastTime, demoRiskMode]);
 
-  function fitAllRoutes(map) {
-    if (!window.google || !routePaths.length) return;
+  // Initialize Mapbox with the familiar light road-map style.
+  useEffect(() => {
+    if (!mapContainerRef.current || mapRef.current) return undefined;
+    if (!MAPBOX_ACCESS_TOKEN) {
+      console.error("Missing VITE_MAPBOX_ACCESS_TOKEN in frontend/.env");
+      return undefined;
+    }
 
-    const bounds = new window.google.maps.LatLngBounds();
+    const map = new mapboxgl.Map({
+      container: mapContainerRef.current,
+      accessToken: MAPBOX_ACCESS_TOKEN,
+      style: "mapbox://styles/mapbox/streets-v12",
+      center: [76.9558, 11.0168],
+      zoom: 6,
+      attributionControl: true,
+    });
+    map.addControl(new mapboxgl.NavigationControl({ showCompass: true }), "top-right");
+    map.addControl(new mapboxgl.FullscreenControl(), "top-right");
+    mapRef.current = map;
 
-    routePaths.forEach(({ path }) => {
-      path.forEach(point => bounds.extend(point));
+    const handleMapLoad = () => {
+      map.resize();
+      setMapReady(true);
+    };
+    map.on("load", handleMapLoad);
+
+    return () => {
+      map.off("load", handleMapLoad);
+      markersRef.current.forEach(marker => marker.remove());
+      markersRef.current = [];
+      map.remove();
+      mapRef.current = null;
+      setMapReady(false);
+    };
+  }, []);
+
+  // Update route layers and checkpoint markers whenever route/forecast selection changes.
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !mapReady || !map.isStyleLoaded()) return undefined;
+
+    const renderMapData = () => {
+      const emptyFeatureCollection = { type: "FeatureCollection", features: [] };
+    const lineFeature = (path, properties = {}) => ({
+      type: "Feature",
+      properties,
+      geometry: { type: "LineString", coordinates: path.map(point => [point.lng, point.lat]) },
     });
 
-    if (!bounds.isEmpty()) map.fitBounds(bounds, 55);
-  }
+    const alternativeFeatures = routePaths
+      .filter(({ route }) => String(route.route_id) !== String(activeRoute?.route_id))
+      .filter(({ path }) => path.length > 1)
+      .map(({ route, path }, index) => lineFeature(path, {
+        color: ROUTE_COLORS[(routes.findIndex(item => item.route_id === route.route_id)) % 3] || ROUTE_COLORS[index % 3],
+      }));
+    const underlayFeatures = activePath.length > 1 && activeRiskSegments.length
+      ? [lineFeature(activePath)] : [];
+    const riskFeatures = activeRiskSegments.map(segment => lineFeature(segment.path, {
+      color: RISK_COLORS[segment.risk] || RISK_COLORS.UNKNOWN,
+    }));
+    const activePlainFeatures = activePath.length > 1 && !activeRiskSegments.length
+      ? [lineFeature(activePath, { color: ROUTE_COLORS[Math.max(0, routes.findIndex(r => r.route_id === activeRoute?.route_id)) % 3] })]
+      : [];
 
-  if (!MAPS_KEY) {
-    return (
-      <div className="map-preview" style={{ minHeight: 400, padding: 24 }}>
-        <MapPin size={32} />
-        <h3>Google Maps API key required</h3>
-        <p className="muted">
-          Configure VITE_GOOGLE_MAPS_API_KEY in frontend/.env.
-        </p>
-      </div>
-    );
-  }
+    const setSource = (id, data) => {
+      const source = map.getSource(id);
+      if (source) source.setData({ type: "FeatureCollection", features: data });
+      else map.addSource(id, { type: "geojson", data: { type: "FeatureCollection", features: data } });
+    };
 
-  if (loadError) {
-    return (
-      <div className="map-preview" style={{ minHeight: 400, padding: 24 }}>
-        <AlertTriangle size={30} />
-        <h3>Google Maps could not load</h3>
-        <p className="muted">
-          Check your API key, Maps JavaScript API and referrer restrictions.
-        </p>
-      </div>
-    );
-  }
+    setSource("route-alternatives", alternativeFeatures);
+    setSource("route-active-underlay", underlayFeatures);
+    setSource("route-active", activePlainFeatures);
+    setSource("route-risk-segments", riskFeatures);
 
-  if (!isLoaded) {
-    return (
-      <div className="map-preview" style={{ minHeight: 400 }}>
-        Loading map...
-      </div>
-    );
-  }
+    const addLineLayer = (id, source, width, opacity) => {
+      if (!map.getLayer(id)) map.addLayer({
+        id, type: "line", source,
+        layout: { "line-cap": "round", "line-join": "round" },
+        paint: { "line-color": ["coalesce", ["get", "color"], "#64748b"], "line-width": width, "line-opacity": opacity },
+      });
+    };
+    addLineLayer("route-alternatives-line", "route-alternatives", 4, 0.48);
+    addLineLayer("route-active-underlay-line", "route-active-underlay", 7, 0.3);
+    addLineLayer("route-active-line", "route-active", 7, 1);
+    addLineLayer("route-risk-segments-line", "route-risk-segments", 7, 1);
+
+    markersRef.current.forEach(marker => marker.remove());
+    markersRef.current = [];
+
+    const makeMarker = (lngLat, color, label, title) => {
+      const element = document.createElement("div");
+      element.className = "routewise-map-marker";
+      element.textContent = label;
+      element.title = title;
+      element.style.background = color;
+      const marker = new mapboxgl.Marker({ element, anchor: "center" }).setLngLat(lngLat).addTo(map);
+      markersRef.current.push(marker);
+    };
+
+    if (activePath.length) {
+      makeMarker([activePath[0].lng, activePath[0].lat], "#16865f", "A", "Origin");
+      makeMarker([activePath[activePath.length - 1].lng, activePath[activePath.length - 1].lat], "#26384d", "B", "Destination");
+    }
+
+    (activeRoute?.checkpoints || []).forEach((point, index) => {
+      if (typeof point.latitude !== "number" || typeof point.longitude !== "number") return;
+      const forecast = getForecastAtTime(point, forecastTime);
+      const risk = demoRiskMode ? getDemoRisk(index)
+        : forecastTime ? (forecast?.risk?.overall_risk || "UNKNOWN")
+          : (point.risk?.overall_risk || "UNKNOWN");
+      const weather = forecast || point.weather || {};
+      const element = document.createElement("button");
+      element.type = "button";
+      element.className = "routewise-checkpoint-marker";
+      element.style.background = RISK_COLORS[risk] || RISK_COLORS.UNKNOWN;
+      element.title = `Checkpoint ${index + 1}: ${risk}`;
+      element.setAttribute("aria-label", element.title);
+      const popupContent = document.createElement("div");
+      popupContent.className = "routewise-checkpoint-popup";
+      const heading = document.createElement("div");
+      heading.className = "routewise-popup-heading";
+      const title = document.createElement("strong");
+      title.textContent = `Checkpoint ${point.checkpoint_number ?? index + 1}`;
+      const badge = document.createElement("span");
+      badge.textContent = risk.replaceAll("_", " ");
+      badge.style.color = RISK_COLORS[risk] || RISK_COLORS.UNKNOWN;
+      badge.style.background = `${RISK_COLORS[risk] || RISK_COLORS.UNKNOWN}18`;
+      heading.append(title, badge);
+      popupContent.append(heading);
+      const rows = [
+        ["Distance", `${point.distance_miles ?? "—"} miles`],
+        ["Arrival", formatTime(point.estimated_arrival)],
+        ...(forecast?.forecast_time ? [["Forecast", formatTime(forecast.forecast_time)]] : []),
+        ["Wind", `${weather.wind_speed ?? "—"} mph`],
+        ["Rain", `${weather.rain_inches_per_hour ?? "—"} in/hr`],
+        ["Snow", `${weather.snow_inches_per_hour ?? "—"} in/hr`],
+      ];
+      rows.forEach(([label, value]) => {
+        const row = document.createElement("div");
+        row.className = "routewise-popup-row";
+        const labelNode = document.createElement("span");
+        labelNode.textContent = label;
+        const valueNode = document.createElement("strong");
+        valueNode.textContent = String(value);
+        row.append(labelNode, valueNode);
+        popupContent.append(row);
+      });
+      const popup = new mapboxgl.Popup({ offset: 18, closeButton: true, maxWidth: "280px" }).setDOMContent(popupContent);
+      const marker = new mapboxgl.Marker({ element, anchor: "center" })
+        .setLngLat([point.longitude, point.latitude])
+        .setPopup(popup)
+        .addTo(map);
+      markersRef.current.push(marker);
+    });
+
+    const allCoordinates = routePaths.flatMap(({ path }) => path.map(point => [point.lng, point.lat]));
+    if (allCoordinates.length > 1) {
+      const bounds = allCoordinates.reduce(
+        (result, coordinate) => result.extend(coordinate),
+        new mapboxgl.LngLatBounds(allCoordinates[0], allCoordinates[0])
+      );
+      map.fitBounds(bounds, { padding: 55, maxZoom: 10, duration: 500 });
+    } else if (activePath.length === 1) {
+      map.flyTo({ center: [activePath[0].lng, activePath[0].lat], zoom: 8 });
+    }
+    };
+
+    renderMapData();
+    return undefined;
+  }, [mapReady, routePaths, routes, activeRoute, activePath, activeRiskSegments, forecastTime, demoRiskMode]);
 
   return (
     <div style={{ width: "100%" }}>
       {routes.length > 0 && (
-        <div style={{
-          display: "flex",
-          flexWrap: "wrap",
-          gap: 8,
-          marginBottom: 12,
-        }}>
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginBottom: 12 }}>
           {routes.map((route, index) => (
             <button
               key={route.route_id}
               type="button"
-              onClick={() => {
-                setSelectedRouteId(route.route_id);
-                setSelectedCheckpoint(null);
-              }}
+              onClick={() => setSelectedRouteId(route.route_id)}
               style={{
                 border: String(activeRoute?.route_id) === String(route.route_id)
-                  ? `2px solid ${ROUTE_COLORS[index % 3]}`
-                  : "1px solid #dce3e9",
-                background: "#fff",
-                color: "#263445",
-                borderRadius: 9,
-                padding: "8px 12px",
-                cursor: "pointer",
-                fontWeight: 600,
+                  ? `2px solid ${ROUTE_COLORS[index % 3]}` : "1px solid #dce3e9",
+                background: "#fff", color: "#263445", borderRadius: 9,
+                padding: "8px 12px", cursor: "pointer", fontWeight: 600,
               }}
             >
-              <span style={{
-                display: "inline-block",
-                width: 9,
-                height: 9,
-                borderRadius: "50%",
-                background: ROUTE_COLORS[index % 3],
-                marginRight: 7,
-              }} />
-
-              Route {index + 1}
-              {route.is_recommended ? " · Recommended" : ""}
+              <span style={{ display: "inline-block", width: 9, height: 9, borderRadius: "50%", background: ROUTE_COLORS[index % 3], marginRight: 7 }} />
+              Route {index + 1}{route.is_recommended ? " · Recommended" : ""}
             </button>
           ))}
         </div>
       )}
 
-      <div style={{
-        height: 480,
-        width: "100%",
-        borderRadius: 12,
-        overflow: "hidden",
-        border: "1px solid #dce3e9",
-      }}>
-        <GoogleMap
-          mapContainerStyle={mapContainerStyle}
-          center={activePath[0] || defaultCenter}
-          zoom={7}
-          onLoad={fitAllRoutes}
-          options={{
-            mapTypeControl: false,
-            streetViewControl: false,
-            fullscreenControl: true,
-            clickableIcons: false,
-            gestureHandling: "greedy",
-          }}
-        >
-          {routePaths.map(({ route, path }, index) => {
-            const isActive =
-              String(route.route_id) === String(activeRoute?.route_id);
-
-            // Keep alternative routes visible, while the selected route is
-            // drawn as risk-coloured checkpoint segments below.
-            if (isActive && activeRiskSegments.length > 0) {
-              return (
-                <PolylineF
-                  key={`active-route-underlay-${route.route_id}`}
-                  path={path}
-                  options={{
-                    strokeColor: "#64748b",
-                    strokeOpacity: 0.28,
-                    strokeWeight: 5,
-                    zIndex: 1,
-                  }}
-                />
-              );
-            }
-
-            return (
-              <PolylineF
-                key={route.route_id}
-                path={path}
-                options={{
-                  strokeColor: ROUTE_COLORS[index % 3],
-                  strokeOpacity: isActive ? 1 : 0.48,
-                  strokeWeight: isActive ? 7 : 4,
-                  zIndex: isActive ? 2 : 1,
-                }}
-              />
-            );
-          })}
-
-          {activeRiskSegments.map(segment => (
-            <PolylineF
-              key={segment.key}
-              path={segment.path}
-              options={{
-                strokeColor: RISK_COLORS[segment.risk] || RISK_COLORS.UNKNOWN,
-                strokeOpacity: 1,
-                strokeWeight: 7,
-                zIndex: 5,
-              }}
-            />
-          ))}
-
-          {activePath.length > 0 && (
-            <>
-              <MarkerF
-                position={activePath[0]}
-                title="Origin"
-                label="A"
-              />
-
-              <MarkerF
-                position={activePath[activePath.length - 1]}
-                title="Destination"
-                label="B"
-              />
-            </>
-          )}
-
-          {(activeRoute?.checkpoints || []).map((point, index) => {
-            if (
-              typeof point.latitude !== "number" ||
-              typeof point.longitude !== "number"
-            ) return null;
-
-            const forecast = getForecastAtTime(point, forecastTime);
-
-            const risk = demoRiskMode
-              ? getDemoRisk(index)
-              : forecastTime
-                ? (forecast?.risk?.overall_risk || "UNKNOWN")
-                : (point.risk?.overall_risk || "UNKNOWN");
-
-            const weather = forecast || point.weather || {};
-
-            return (
-              <MarkerF
-                key={`${activeRoute.route_id}-${point.checkpoint_number || index}`}
-                position={{
-                  lat: point.latitude,
-                  lng: point.longitude,
-                }}
-                title={`Checkpoint ${index + 1}: ${risk}`}
-                icon={{
-                  path: window.google.maps.SymbolPath.CIRCLE,
-                  fillColor: RISK_COLORS[risk] || RISK_COLORS.UNKNOWN,
-                  fillOpacity: 1,
-                  strokeColor: "#fff",
-                  strokeWeight: 2,
-                  scale: 8,
-                }}
-                onClick={() => setSelectedCheckpoint({
-                  point,
-                  weather,
-                  risk,
-                  forecastTime: forecast?.forecast_time || null,
-                })}
-              />
-            );
-          })}
-
-          {selectedCheckpoint && (
-            <InfoWindowF
-              position={{
-                lat: selectedCheckpoint.point.latitude,
-                lng: selectedCheckpoint.point.longitude,
-              }}
-              onCloseClick={() => setSelectedCheckpoint(null)}
-            >
-              <div style={{
-                width: 230,
-                padding: "4px 2px 2px",
-                color: "#263445",
-                background: "#ffffff",
-                fontFamily: "Arial, sans-serif",
-                fontSize: 13,
-                lineHeight: 1.4,
-              }}>
-                <div style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 12,
-                  paddingBottom: 10,
-                  marginBottom: 8,
-                  borderBottom: "1px solid #e8edf2",
-                }}>
-                  <strong style={{ color: "#172b3d", fontSize: 15 }}>
-                    Checkpoint {selectedCheckpoint.point.checkpoint_number}
-                  </strong>
-                  <span style={{
-                    display: "inline-flex",
-                    alignItems: "center",
-                    padding: "4px 9px",
-                    borderRadius: 20,
-                    background: `${RISK_COLORS[selectedCheckpoint.risk] || "#16a36a"}18`,
-                    color: RISK_COLORS[selectedCheckpoint.risk] || "#16a36a",
-                    fontSize: 11,
-                    fontWeight: 700,
-                    letterSpacing: 0.3,
-                  }}>
-                    {selectedCheckpoint.risk}
-                  </span>
-                </div>
-
-                <div style={{ display: "grid", gap: 8 }}>
-                  {[
-                    ["Distance", `${selectedCheckpoint.point.distance_miles} miles`],
-                    ["Arrival", formatTime(selectedCheckpoint.point.estimated_arrival)],
-                    ...(selectedCheckpoint.forecastTime ? [["Forecast", formatTime(selectedCheckpoint.forecastTime)]] : []),
-                    ["Wind", `${selectedCheckpoint.weather.wind_speed ?? "—"} mph`],
-                    ["Rain", `${selectedCheckpoint.weather.rain_inches_per_hour ?? "—"} in/hr`],
-                    ["Snow", `${selectedCheckpoint.weather.snow_inches_per_hour ?? "—"} in/hr`],
-                  ].map(([label, value]) => (
-                    <div key={label} style={{
-                      display: "flex",
-                      alignItems: "baseline",
-                      justifyContent: "space-between",
-                      gap: 12,
-                    }}>
-                      <span style={{ color: "#748293" }}>{label}</span>
-                      <strong style={{
-                        color: "#263445",
-                        fontWeight: 600,
-                        textAlign: "right",
-                      }}>{value}</strong>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            </InfoWindowF>
-          )}
-        </GoogleMap>
-      </div>
+      <div
+        ref={mapContainerRef}
+        className="routewise-map-canvas"
+        role="application"
+        aria-label={`Route map${trip?.origin && trip?.destination ? ` from ${trip.origin} to ${trip.destination}` : ""}`}
+      />
 
       <p className="muted small" style={{ margin: "10px 2px 0" }}>
-        Selected-route segments are coloured by the weather risk at the
-        checkpoint ending each segment. Colours follow the selected forecast hour.
+        Selected-route segments are coloured by the weather risk at the checkpoint ending each segment. Colours follow the selected forecast hour. Map data and styling © Mapbox, © OpenStreetMap contributors.
       </p>
 
-      <div style={{
-        display: "flex",
-        flexWrap: "wrap",
-        gap: 14,
-        padding: "12px 2px",
-        fontSize: 12,
-      }}>
+      <div style={{ display: "flex", flexWrap: "wrap", gap: 14, padding: "12px 2px", fontSize: 12 }}>
         {Object.entries(RISK_COLORS).map(([risk, color]) => (
-          <span
-            key={risk}
-            style={{
-              display: "inline-flex",
-              alignItems: "center",
-              gap: 5,
-            }}
-          >
-            <i style={{
-              width: 9,
-              height: 9,
-              borderRadius: "50%",
-              background: color,
-            }} />
-
+          <span key={risk} style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+            <i style={{ width: 9, height: 9, borderRadius: "50%", background: color }} />
             {risk.replaceAll("_", " ")}
           </span>
         ))}
@@ -740,7 +589,7 @@ function Overview({ setPage, routes, trip }) {
           </div>
 
           <span className="live-label">
-            <span /> Google Maps
+            <span /> Mapbox Streets
           </span>
         </div>
 
